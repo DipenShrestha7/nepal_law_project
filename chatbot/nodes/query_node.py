@@ -8,18 +8,27 @@ from chatbot.utils.extraction import extract_statutory_anchors
 from chatbot.services.clients import llm
 
 
-class LegalSearchPlan(BaseModel):
-    official_act_en: str = Field(
+class TargetAct(BaseModel):
+    act_en: str = Field(
         description="Official English title of the governing Nepalese statute (e.g., 'National Civil (Code) Act, 2017')"
     )
-    official_act_ne: str = Field(
+    act_ne: str = Field(
         description="Official Nepali title in Devanagari (e.g., 'मुलुकी देवानी संहिता, २०७४')"
     )
+    focused_query: str = Field(
+        description="Keyword-dense search phrase to match sections inside this specific Act"
+    )
+
+
+class LegalSearchPlan(BaseModel):
+    target_acts: List[TargetAct] = Field(
+        description="All governing Nepalese Acts needed to answer the question (1 if one law covers it, or multiple if the question spans different laws)"
+    )
     statutory_keywords: List[str] = Field(
-        description="3-5 formal statutory terms or phrases likely to appear inside the exact section (e.g., ['conclude marriage', 'twenty years of age'])"
+        description="3-5 formal statutory terms likely to appear inside the exact sections"
     )
     sub_queries: List[str] = Field(
-        description="1-3 focused, keyword-dense search phrases for in-memory BM25 section matching"
+        description="1-3 focused search phrases for in-memory BM25 section matching"
     )
 
 
