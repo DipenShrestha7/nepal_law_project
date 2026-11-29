@@ -27,9 +27,7 @@ class DocumentFetchResult:
     file_text: str | None = None
     file_type: str | None = None  # "pdf", "embedded_pdf", "html_statute"
     is_english: bool = False
-    target_collection: str | None = (
-        None  # "core_english_statutes" or "nepali_legal_chunks"
-    )
+    target_collection: str | None = None
     error_message: str | None = None
 
 

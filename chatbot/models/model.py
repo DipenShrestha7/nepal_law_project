@@ -14,6 +14,7 @@ class StatutoryAnchors(TypedDict):
 
 class LegalGraphState(TypedDict, total=False):
     question: str
+    target_acts: List[Dict[str, str]]
     official_act_en: str
     official_act_ne: str
     statutory_keywords: List[str]
