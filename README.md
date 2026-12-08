@@ -1,154 +1,90 @@
 # Nepal Law Project
 
-Nepal Law Project is an English-language legal question-answering assistant for
-Nepalese laws. It uses retrieval-augmented generation (RAG) rather than asking
-an AI model to answer from memory. Legal text is indexed in Qdrant, relevant
-provisions are retrieved for each question, and an OpenRouter-hosted language
-model generates an answer from that retrieved context.
+Nepal Law Project is an English-language chatbot that helps people look up and
+understand Nepalese laws. You can ask a legal question in the terminal, and the
+chatbot finds relevant text from Nepalese statutes and uses it to prepare an
+answer.
 
-This project is intended for legal information and research support. It is not
-a substitute for advice from a qualified legal professional.
+The chatbot is for legal information and research support, not a substitute for
+advice from a qualified legal professional. Always check important answers
+against current official legal sources.
 
 ## How it works
 
-The interactive application is started by [`chatbot/main.py`].
-Each question passes through the following LangGraph workflow:
+When you ask a question, the chatbot:
 
-1. **Query preparation** - The question is parsed for statutory anchors such as
-   act names, article numbers, section numbers, and schedules. An LLM also
-   expands the question into formal legal search terms.
-2. **Hybrid retrieval** - The expanded queries are embedded with the dense
-   `BAAI/bge-m3` model and the sparse `Qdrant/bm25` model. Both vectors are
-   searched in the `nepal_laws_en_hybrid` Qdrant collection and combined using
-   reciprocal-rank fusion.
-3. **Filtering and deduplication** - Results are filtered for English content,
-   relevant statutory anchors, and diverse provisions. At most ten documents
-   are passed to the answer stage.
-4. **Web fallback** - If the local Qdrant search returns no documents, the
-   application searches the web with Tavily and uses the returned sources as
-   context.
-5. **Answer generation** - Retrieved context and source metadata are sent to
-   the OpenRouter model with the legal system prompt. The generated response is
-   displayed in the terminal.
+1. Separates the question into smaller requests when it contains more than one.
+2. Identifies relevant Acts and search terms, including any section or article
+   references in the question.
+3. Looks for the relevant statute in its verified local PDF cache, curated
+   sources, and the web. It reads the document and selects provisions related
+   to your question.
+4. Searches the web for requests it could not answer from the statute text.
+5. Gives the retrieved legal text to an AI model, which writes an answer based
+   on that information and indicates when the available sources are not enough.
 
-## Project structure
+The chatbot runs as a command-line application and uses LangGraph to manage
+these steps. It retrieves statutes directly from the web and cache; the
+separate legal-document ingestion scripts are not part of the chatbot's
+current question-answering flow.
 
-```text
-chatbot/
-  main.py                 Interactive command-line application
-  graph.py                LangGraph workflow definition
-  config.py               Environment-based configuration
-  nodes/                  Query, retrieval, formatting, and answer nodes
-  services/               Qdrant and language-model clients
-  tools/                  Tavily web-search fallback
-  prompt/                 Legal answer-generation prompt
-  models/                 Typed graph state
-scraping/
-  ingest_en_hybrid/
-    ingest_constitution.py  Ingest the Constitution PDF
-    ingest_other.py         Ingest other English legal PDFs
-requirements.txt           Python dependencies
-```
+## Set up
 
-## Requirements
+You need Python 3.10 or newer, internet access, and API keys for OpenRouter and
+Tavily. PyTorch is also required by the chatbot.
 
-- Python 3.10 or newer
-- A Qdrant instance (Qdrant Cloud or a self-hosted server)
-- An OpenRouter API key
-- A Tavily API key for the web-search fallback
-- English Nepalese legal PDFs if building or updating the local index
-
-The dense embedding model is downloaded by
-`sentence-transformers` on first use. The sparse BM25 model is also downloaded
-when the application or ingestion scripts first start.
-
-## Installation
-
-From the repository root, create and activate a virtual environment:
-
-### Windows PowerShell
+From the repository root, install the packages:
 
 ```powershell
-python -m venv venv
-.\venv\Scripts\Activate.ps1
-python -m pip install -r requirements.txt
+python -m pip install -r chatbot/requirements.txt
+python -m pip install torch
 ```
 
-### macOS/Linux
-
-```bash
-python3 -m venv venv
-source venv/bin/activate
-python -m pip install -r requirements.txt
-```
-
-## Configuration
-
-Create a `.env` file in the repository root. `.env` is ignored by Git and
-should never be committed.
+Create a `.env` file in the repository root:
 
 ```dotenv
-QDRANT_URL=https://your-qdrant-endpoint
-QDRANT_API_KEY=your-qdrant-api-key
 OPENROUTER_API_KEY=your-openrouter-api-key
 TAVILY_API_KEY=your-tavily-api-key
 APP_URL=http://localhost:3000
 ```
 
-`APP_URL` is optional and is used as the OpenRouter HTTP referer. The Qdrant
-collection used by the chatbot is `nepal_laws_en_hybrid`.
+`APP_URL` is optional. Do not commit your API keys.
 
-## Build the legal index
+## Run
 
-The chatbot expects English legal documents to already be indexed in Qdrant.
-Put PDFs in `data/raw_pdfs/en/`. The ingestion scripts create the hybrid
-collection and its payload indexes when needed.
-
-To ingest the Constitution, place the file at
-`data/raw_pdfs/en/constitution.pdf` and run:
-
-```powershell
-python -m scraping.ingest_en_hybrid.ingest_constitution
-```
-
-To ingest other English legal PDFs, run the ingestion script with the default
-directory:
-
-```powershell
-python -m scraping.ingest_en_hybrid.ingest_other
-```
-
-You can also ingest a different directory or a single PDF:
-
-```powershell
-python -m scraping.ingest_en_hybrid.ingest_other --path data/raw_pdfs/en
-python -m scraping.ingest_en_hybrid.ingest_other --path data/raw_pdfs/en/example.pdf
-```
-
-Use the script's `--help` option to see all supported options, including
-re-ingesting files already recorded in
-`data/other_english_ingestion_log.json`.
-
-## Run the chatbot
-
-From the repository root, with the virtual environment activated and `.env`
-configured:
+From the repository root:
 
 ```powershell
 python -m chatbot.main
 ```
 
-Then enter an English legal question at the `User Query:` prompt. Type `exit`
-or `quit` to close the session. The first startup can take time because the
-embedding models must be loaded.
+Enter an English legal question at the prompt. Type `exit` or `quit` to end the
+session.
 
-## Notes and limitations
+## Tests
 
-- The current retrieval collection is English-only
-  (`nepal_laws_en_hybrid`), even though the repository contains some
-  multilingual and experimental code.
-- A missing or unreachable Qdrant collection causes local retrieval to return
-  no documents; the workflow then attempts the Tavily fallback.
-- Answers depend on the contents and freshness of the indexed PDFs and any web
-  sources returned by Tavily. Always verify important legal conclusions against
-  current primary sources.
+Run the chatbot tests from the repository root:
+
+```powershell
+python -m unittest discover -s chatbot/tests -v
+```
+
+## Separate document ingestion
+
+The repository also includes scripts for building an English legal-document
+index. This index is separate from the chatbot's current retrieval flow.
+
+To ingest the Constitution, place it at
+`data/raw_pdfs/en/constitution.pdf`, then run:
+
+```powershell
+python -m scraping.ingest_en_hybrid.ingest_constitution
+```
+
+To ingest other PDFs, run:
+
+```powershell
+python -m scraping.ingest_en_hybrid.ingest_other --path data/raw_pdfs/en
+```
+
+Use `--help` to see the ingestion options.

@@ -19,6 +19,8 @@ __pycache__/
 *.so
 .pytest_cache/
 testing/
+chatbot/cache/
+chatbot/tests/
 
 # ==========================================
 # Data Pipeline & Raw Files

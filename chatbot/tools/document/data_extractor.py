@@ -22,6 +22,45 @@ translator_llm = ChatOpenAI(
     },
 )
 
+RETRIEVAL_STOPWORDS = {
+    "a",
+    "an",
+    "act",
+    "and",
+    "are",
+    "about",
+    "be",
+    "by",
+    "can",
+    "code",
+    "could",
+    "does",
+    "for",
+    "from",
+    "how",
+    "in",
+    "is",
+    "law",
+    "of",
+    "on",
+    "or",
+    "should",
+    "section",
+    "statute",
+    "subsection",
+    "the",
+    "this",
+    "to",
+    "under",
+    "was",
+    "what",
+    "when",
+    "which",
+    "who",
+    "with",
+    "would",
+}
+
 
 def extract_and_split_pdf_in_memory(pdf_bytes: bytes) -> list[str]:
     """
@@ -58,17 +97,33 @@ def filter_top_sections_in_memory(
     sections: list[str], user_query: str, top_k: int = 3
 ) -> list[str]:
     """
-    Runs lightning-fast BM25 keyword match over sections in memory.
-    Execution time: < 0.01 seconds.
+    Ranks sections with BM25 and rejects candidates matching fewer than two
+    distinct meaningful query terms.
     """
     if not sections:
         return []
 
     tokenized_corpus = [re.findall(r"\w+", sec.lower()) for sec in sections]
     tokenized_query = re.findall(r"\w+", user_query.lower())
-
+    meaningful_query_tokens = [
+        token for token in tokenized_query if token not in RETRIEVAL_STOPWORDS
+    ]
+    if not meaningful_query_tokens:
+        return []
     bm25 = BM25Okapi(tokenized_corpus)
-    top_sections = bm25.get_top_n(tokenized_query, sections, n=top_k)
+    query_token_set = set(meaningful_query_tokens)
+    ranked_sections = sorted(
+        zip(bm25.get_scores(tokenized_query), sections, tokenized_corpus),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    top_sections = [
+        section
+        for _, section, section_tokens in ranked_sections
+        if len(query_token_set.intersection(section_tokens)) >= 2
+    ][:top_k]
+    if not top_sections:
+        return []
 
     # A PDF may be split at sub-clause boundaries (for example, 29(1)(a)).
     # Expand each BM25 hit to every chunk belonging to its parent section so
@@ -118,7 +173,7 @@ async def translate_snippets_if_needed(snippets: list[str], is_english: bool) ->
     prompt = f"""
     You are an expert Nepalese legal translator.
     Translate the following Nepalese legal provisions into clear, precise legal English.
-    Preserve all section numbers, fines, terms of imprisonment, and legal conditions.
+    Preserve all [Source Statute: ...] headers, section numbers, fines, terms of imprisonment, and legal conditions.
 
     Nepali Text:
     {combined_text}
@@ -133,6 +188,7 @@ async def live_web_search_and_extract(
     user_query: str,
     act_en: str | None = None,
     act_ne: str | None = None,
+    query_specs: list[dict[str, str]] | None = None,
 ) -> dict:
     """
     Master Live Pipeline:
@@ -142,6 +198,22 @@ async def live_web_search_and_extract(
     4. Translates required snippets via AI if Nepali.
     5. Returns clean English context ready for the answer node.
     """
+    if not query_specs:
+        query_specs = [
+            {
+                "question_id": "Q1",
+                "question": user_query,
+                "search_query": user_query,
+            }
+        ]
+
+    search_terms = list(
+        dict.fromkeys(
+            spec.get("search_query", "").strip()
+            for spec in query_specs
+            if spec.get("search_query", "").strip()
+        )
+    )[:3]
     fetcher = WebDocumentFetcher()
     print(f"[Live Fetch] Searching web for latest version of '{act_name}'...")
 
@@ -150,6 +222,7 @@ async def live_web_search_and_extract(
         act_name=act_name,
         act_en=act_en,
         act_ne=act_ne,
+        search_terms=search_terms,
     )
 
     if not fetch_result.success:
@@ -166,37 +239,81 @@ async def live_web_search_and_extract(
 
     # 2. Extract & split either a PDF or complete HTML statute in memory
     if fetch_result.file_bytes:
-        sections = extract_and_split_pdf_in_memory(fetch_result.file_bytes)
+        pdf_bytes = fetch_result.file_bytes
+        sections = extract_and_split_pdf_in_memory(pdf_bytes)
+        fetch_result.file_bytes = None
+        del pdf_bytes
     elif fetch_result.file_text:
         text = unicodedata.normalize("NFC", fetch_result.file_text)
         text = re.sub(r"\s+", " ", text).strip()
         sections = [text[i : i + 800] for i in range(0, len(text), 700)] if text else []
+        fetch_result.file_text = None
+        del text
     else:
         return {
             "success": False,
             "error": "Document retrieval returned no usable PDF or HTML text.",
         }
 
-    # 3. Filter top 3 most relevant sections using BM25
-    top_snippets = filter_top_sections_in_memory(
-        sections=sections, user_query=user_query, top_k=7
-    )
+    # 3. Rank and translate each assigned request in sequence against this one document.
+    # 3. Rank and translate each assigned request in sequence against this one document.
+    statute_title = (act_en or act_name).strip()
+    extracted_results = []
+    for query_spec in query_specs:
+        search_query = (
+            query_spec.get("search_query") or query_spec.get("question") or user_query
+        )
+        top_snippets = filter_top_sections_in_memory(
+            sections=sections, user_query=search_query, top_k=7
+        )
+        print(
+            f"[Section Retrieval] {query_spec.get('question_id', '')}: "
+            f"matched {len(top_snippets)} sections"
+        )
+        if not top_snippets:
+            extracted_results.append(
+                {
+                    "success": False,
+                    "question_id": query_spec.get("question_id", ""),
+                    "question": query_spec.get("question", ""),
+                    "error": "No relevant sections found in downloaded document.",
+                }
+            )
+            continue
 
-    if not top_snippets:
+        # Prepend the governing Act title to every individual section after BM25 ranking
+        labeled_snippets = [
+            f"[Source Statute: {statute_title}]\n{snippet}" for snippet in top_snippets
+        ]
+
+        clean_english_context = await translate_snippets_if_needed(
+            snippets=labeled_snippets, is_english=fetch_result.is_english
+        )
+        extracted_results.append(
+            {
+                "success": True,
+                "question_id": query_spec.get("question_id", ""),
+                "question": query_spec.get("question", ""),
+                "extracted_context": clean_english_context,
+            }
+        )
+
+    if not any(result["success"] for result in extracted_results):
         return {
             "success": False,
             "error": "No relevant sections found in downloaded document.",
+            "results": extracted_results,
         }
 
-    # 4. Translate only the top 3 snippets if Devanagari
-    clean_english_context = await translate_snippets_if_needed(
-        snippets=top_snippets, is_english=fetch_result.is_english
-    )
-
-    # 5. Return live extracted context to Answer Generation Node
+    # 4. Return only extracted text, not the downloaded file bytes, to graph state.
     return {
         "success": True,
         "source_url": fetch_result.source_url,
         "is_english_source": fetch_result.is_english,
-        "extracted_context": clean_english_context,
+        "results": extracted_results,
+        "extracted_context": "\n\n".join(
+            result["extracted_context"]
+            for result in extracted_results
+            if result["success"]
+        ),
     }

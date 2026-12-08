@@ -14,6 +14,7 @@ def generate_answer_node(state: LegalGraphState) -> Dict[str, Any]:
     question = state.get("question", "").strip()
     context = state.get("context_str", "").strip()
     docs = state.get("documents", [])
+    prompt_parts = state.get("prompt_parts") or ([question] if question else [])
 
     # 1. Early return if no context/documents were retrieved
     if not docs or not context:
@@ -35,10 +36,18 @@ def generate_answer_node(state: LegalGraphState) -> Dict[str, Any]:
     print("======================================\n")
 
     # 3. Formulate structured messages
+    request_order = "\n".join(
+        f"Q{index}: {part}" for index, part in enumerate(prompt_parts, start=1)
+    )
     formatted_human_prompt = (
         f"=== LEGAL CONTEXT ===\n"
         f"{context}\n"
         f"=====================\n\n"
+        f"ANSWER EACH REQUEST BELOW IN ORDER. Do not omit a request. "
+        f"If the retrieved context does not support an answer, say so without "
+        f"guessing. Use only context blocks labeled with the matching Q number; "
+        f"do not use another request's legal provisions to support this answer.\n"
+        f"{request_order}\n\n"
         f"USER QUESTION: {question}"
     )
 

@@ -1,8 +1,14 @@
 import gc
+import hashlib
+import json
+import os
 import re
+import tempfile
+import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import List
-from urllib.parse import unquote, urljoin
+from urllib.parse import unquote, urljoin, urlparse
 
 import httpx
 import pymupdf
@@ -13,6 +19,16 @@ from langchain_tavily import TavilySearch
 load_dotenv()
 
 MAX_DOWNLOAD_BYTES = 15 * 1024 * 1024  # 15 MB safety cap for 512 MB RAM environments
+MAX_CANDIDATES_TO_INSPECT = 10
+MIN_ACCEPTABLE_SCORE = 30
+HIGH_CONFIDENCE_SCORE = 150
+CACHE_TTL_SECONDS = 7 * 24 * 60 * 60
+DOCUMENT_CACHE_DIR = Path(
+    os.getenv(
+        "LEGAL_DOCUMENT_CACHE_DIR",
+        str(Path(__file__).resolve().parents[2] / "cache" / "legal_documents"),
+    )
+)
 
 # ============================================================================
 # 1. Output Data Structure
@@ -166,6 +182,7 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
     try:
         status, content_type, body = await _safe_get(client, url, timeout=15.0)
         if status != 200 or not body:
+            print(f"[Resolver Warning] HTTP {status} or empty response from {url}")
             return {"valid": False, "url": url}
 
         # Case A: Direct PDF Link
@@ -186,7 +203,9 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
 
             for pdf_url in pdf_urls[:3]:
                 try:
-                    p_status, _, p_body = await _safe_get(client, pdf_url, timeout=15.0)
+                    p_status, p_content_type, p_body = await _safe_get(
+                        client, pdf_url, timeout=15.0
+                    )
                     if p_status == 200 and p_body.startswith(b"%PDF"):
                         return {
                             "valid": True,
@@ -194,7 +213,15 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
                             "file_bytes": p_body,
                             "file_type": "embedded_pdf",
                         }
-                except Exception:
+                    print(
+                        f"[Resolver Warning] Embedded link was not a PDF "
+                        f"(HTTP {p_status}, {p_content_type}): {pdf_url}"
+                    )
+                except Exception as error:
+                    print(
+                        f"[Resolver Warning] Embedded PDF failed for {pdf_url}: "
+                        f"{type(error).__name__} {error!r}"
+                    )
                     continue
 
             for detail_url in detail_urls[:3]:
@@ -203,6 +230,10 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
                         client, detail_url, timeout=15.0
                     )
                     if d_status != 200 or not d_body:
+                        print(
+                            f"[Resolver Warning] Detail page returned HTTP "
+                            f"{d_status} or an empty body: {detail_url}"
+                        )
                         continue
                     if d_body.startswith(b"%PDF"):
                         return {
@@ -216,16 +247,26 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
                     del d_body
                     sub_pdfs, _ = _extract_pdf_links_from_html(detail_url, d_html)
                     for sub_pdf in sub_pdfs[:2]:
-                        p_status, _, p_body = await _safe_get(
-                            client, sub_pdf, timeout=15.0
-                        )
-                        if p_status == 200 and p_body.startswith(b"%PDF"):
-                            return {
-                                "valid": True,
-                                "url": sub_pdf,
-                                "file_bytes": p_body,
-                                "file_type": "embedded_pdf",
-                            }
+                        try:
+                            p_status, p_content_type, p_body = await _safe_get(
+                                client, sub_pdf, timeout=15.0
+                            )
+                            if p_status == 200 and p_body.startswith(b"%PDF"):
+                                return {
+                                    "valid": True,
+                                    "url": sub_pdf,
+                                    "file_bytes": p_body,
+                                    "file_type": "embedded_pdf",
+                                }
+                            print(
+                                f"[Resolver Warning] Nested link was not a PDF "
+                                f"(HTTP {p_status}, {p_content_type}): {sub_pdf}"
+                            )
+                        except Exception as error:
+                            print(
+                                f"[Resolver Warning] Nested PDF failed for {sub_pdf}: "
+                                f"{type(error).__name__} {error!r}"
+                            )
 
                     if is_complete_html_statute(d_html):
                         return {
@@ -234,7 +275,11 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
                             "file_text": d_html,
                             "file_type": "html_text",
                         }
-                except Exception:
+                except Exception as error:
+                    print(
+                        f"[Resolver Warning] Detail page failed for {detail_url}: "
+                        f"{type(error).__name__} {error!r}"
+                    )
                     continue
 
             return {
@@ -243,9 +288,16 @@ async def resolve_and_download_url(client: httpx.AsyncClient, url: str) -> dict:
                 "file_text": html_text,
                 "file_type": "html_text",
             }
+        print(
+            f"[Resolver Warning] Unsupported content type '{content_type}' "
+            f"from {url}"
+        )
 
-    except Exception as e:
-        print(f"[Resolver Warning] Failed inspecting {url}: {e}")
+    except Exception as error:
+        print(
+            f"[Resolver Warning] Failed inspecting {url}: "
+            f"{type(error).__name__} {error!r}"
+        )
 
     return {"valid": False, "url": url}
 
@@ -294,7 +346,21 @@ TRUSTED_ARCHIVES = [
     "ag.gov.np",
     "supremecourt.gov.np",
     "fwld.org",
+    "faolex.fao.org",
+    "jica.go.jp",
 ]
+
+KNOWN_DOCUMENT_SOURCES = {
+    "civil_code": [
+        "https://www.jica.go.jp/english/activities/issues/governance/portal/"
+        "__icsFiles/afieldfile/2025/02/06/civil_code_1st_amendment_en.pdf",
+        "https://faolex.fao.org/docs/pdf/nep209663.pdf",
+    ],
+    "penal_code": [
+        "https://bwcimplementation.org/sites/default/files/resource/"
+        "NP_National%20Penal%20Code%20Act_EN.pdf",
+    ],
+}
 
 CURRENT_EDITION_MARKERS = ["2017", "2074", "2076", "२०१७", "२०७४", "२०७६"]
 HISTORICAL_EDITION_MARKERS = ["1993", "2049", "२०४९"]
@@ -368,6 +434,76 @@ def build_search_queries(act_en: str, act_ne: str) -> List[str]:
     return queries
 
 
+def _known_document_sources(
+    act_name: str, act_en: str | None = None, act_ne: str | None = None
+) -> list[str]:
+    title = f"{act_en or act_name} {act_ne or ''}".casefold()
+    if ("civil" in title and "code" in title) or (
+        "देवानी" in title and "संहिता" in title
+    ):
+        return KNOWN_DOCUMENT_SOURCES["civil_code"]
+    if (
+        "penal" in title
+        or "criminal code" in title
+        or ("अपराध" in title and "संहिता" in title)
+    ):
+        return KNOWN_DOCUMENT_SOURCES["penal_code"]
+    return []
+
+
+def _is_trusted_document_source(url: str) -> bool:
+    hostname = (urlparse(url).hostname or "").casefold()
+    if hostname == "gov.np" or hostname.endswith(".gov.np"):
+        return True
+    return any(
+        hostname == domain or hostname.endswith(f".{domain}")
+        for domain in TRUSTED_ARCHIVES
+    )
+
+
+def _matches_expected_document_title(expected_title: str, page_text: str) -> bool:
+    title = expected_title.casefold()
+    title_region = " ".join(page_text[:3000].casefold().split())
+    english_tokens = set(re.findall(r"[a-z]+", title_region))
+    nepali_tokens = set(re.findall(r"[\u0900-\u097f]+", title_region))
+
+    if "civil" in title and "code" in title:
+        has_english_title = bool(
+            re.search(
+                r"\b(?:the\s+)?national\s+civil\s+(?:\(?code\)?\s*)?act\b"
+                r"|\bcivil\s+code\s+of\s+nepal\b",
+                title_region,
+            )
+        )
+        return has_english_title or {"देवानी", "संहिता"}.issubset(nepali_tokens)
+
+    if "penal" in title or "criminal code" in title:
+        has_english_title = bool(
+            re.search(
+                r"\b(?:the\s+)?national\s+(?:penal|criminal)\s+"
+                r"(?:\(?code\)?\s*)?(?:act|code)\b",
+                title_region,
+            )
+        )
+        return has_english_title or {"अपराध", "संहिता"}.issubset(nepali_tokens)
+
+    expected_tokens = [
+        token
+        for token in re.findall(r"[a-z]+", title)
+        if token not in {"the", "national", "nepal", "act", "of", "to"}
+    ]
+    if not expected_tokens:
+        return True
+
+    if not set(expected_tokens).issubset(english_tokens):
+        return False
+    return (
+        "act" not in title
+        or bool(re.search(r"\bact\b", title_region))
+        or "ऐन" in nepali_tokens
+    )
+
+
 def score_candidate_document(
     url: str,
     page1_text: str,
@@ -394,27 +530,8 @@ def score_candidate_document(
         return -500
 
     if expected_title:
-        expected = expected_title.lower()
-        relevance_text = f"{url_lower} {text_lower}"
-        if "penal" in expected or "criminal code" in expected:
-            if not any(
-                marker in relevance_text
-                for marker in ("penal", "criminal code", "muluki", "फौजदारी")
-            ):
-                return -500
-        elif "labour" in expected or "labor" in expected:
-            if "labour" not in relevance_text and "labor" not in relevance_text:
-                return -500
-        else:
-            significant_words = [
-                word
-                for word in re.findall(r"[a-z]{4,}", expected)
-                if word not in {"act", "nepal", "code", "national"}
-            ]
-            if significant_words and not any(
-                word in relevance_text for word in significant_words
-            ):
-                return -500
+        if not _matches_expected_document_title(expected_title, page1_text):
+            return -500
 
     score = 50 if is_english else 10
 
@@ -460,6 +577,8 @@ def score_candidate_document(
     )
     if not is_nepal_source:
         return -500
+    if not _is_trusted_document_source(url):
+        return -500
 
     if (
         "short title and commencement" in text_lower
@@ -468,6 +587,146 @@ def score_candidate_document(
         score += 80
 
     return score
+
+
+def _cache_paths(act_title: str) -> tuple[Path, Path] | None:
+    if not re.search(r"\b(act|code)\b|ऐन|संहिता", act_title, re.IGNORECASE):
+        return None
+    cache_key = hashlib.sha256(
+        " ".join(act_title.casefold().split()).encode("utf-8")
+    ).hexdigest()
+    return (
+        DOCUMENT_CACHE_DIR / f"{cache_key}.pdf",
+        DOCUMENT_CACHE_DIR / f"{cache_key}.json",
+    )
+
+
+def _load_cached_document(
+    act_name: str, act_en: str | None = None
+) -> DocumentFetchResult | None:
+    act_title = act_en or act_name
+    paths = _cache_paths(act_title)
+    if paths is None:
+        return None
+
+    pdf_path, metadata_path = paths
+    if not pdf_path.is_file() or not metadata_path.is_file():
+        return None
+
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        if time.time() - float(metadata["cached_at"]) > CACHE_TTL_SECONDS:
+            print(f"[Document Cache] Expired cached copy for '{act_title}'")
+            return None
+
+        pdf_bytes = pdf_path.read_bytes()
+        if (
+            len(pdf_bytes) > MAX_DOWNLOAD_BYTES
+            or not pdf_bytes.startswith(b"%PDF")
+            or hashlib.sha256(pdf_bytes).hexdigest() != metadata["sha256"]
+        ):
+            print(f"[Document Cache] Invalid cached PDF for '{act_title}'")
+            return None
+
+        is_english, page1_text = inspect_pdf_bytes(pdf_bytes)
+        source_url = metadata["source_url"]
+        if (
+            not page1_text
+            or not _matches_expected_document_title(act_title, page1_text)
+            or not _is_trusted_document_source(source_url)
+            or score_candidate_document(
+                source_url, page1_text, is_english, expected_title=act_title
+            )
+            < MIN_ACCEPTABLE_SCORE
+        ):
+            print(f"[Document Cache] Cached PDF did not pass validation for '{act_title}'")
+            return None
+
+        print(f"[Document Cache] Using verified cached copy for '{act_title}'")
+        return DocumentFetchResult(
+            success=True,
+            source_url=source_url,
+            file_bytes=pdf_bytes,
+            file_type="pdf",
+            is_english=is_english,
+            target_collection=(
+                "core_english_statutes"
+                if is_english
+                else "nepali_legal_chunks"
+            ),
+        )
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print(
+            f"[Document Cache Warning] Could not read cache for '{act_title}': "
+            f"{type(error).__name__} {error!r}"
+        )
+        return None
+
+
+def _atomic_cache_write(path: Path, contents: bytes) -> None:
+    temporary_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb", dir=path.parent, prefix=path.name, suffix=".tmp", delete=False
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            temporary_file.write(contents)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            try:
+                temporary_path.unlink()
+            except OSError as error:
+                print(
+                    f"[Document Cache Warning] Could not remove temporary file "
+                    f"{temporary_path}: {type(error).__name__} {error!r}"
+                )
+
+
+def _cache_verified_pdf(
+    act_name: str, act_en: str | None, result: DocumentFetchResult
+) -> None:
+    if not result.file_bytes or not result.source_url:
+        return
+
+    act_title = act_en or act_name
+    paths = _cache_paths(act_title)
+    if paths is None:
+        return
+
+    is_english, page1_text = inspect_pdf_bytes(result.file_bytes)
+    if (
+        not page1_text
+        or not _matches_expected_document_title(act_title, page1_text)
+        or score_candidate_document(
+            result.source_url, page1_text, is_english, expected_title=act_title
+        )
+        < MIN_ACCEPTABLE_SCORE
+    ):
+        print(f"[Document Cache] Skipped caching unverified PDF for '{act_title}'")
+        return
+
+    pdf_path, metadata_path = paths
+    metadata = {
+        "act_title": act_title,
+        "source_url": result.source_url,
+        "cached_at": time.time(),
+        "sha256": hashlib.sha256(result.file_bytes).hexdigest(),
+    }
+
+    try:
+        DOCUMENT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _atomic_cache_write(pdf_path, result.file_bytes)
+        _atomic_cache_write(
+            metadata_path,
+            json.dumps(metadata, ensure_ascii=False).encode("utf-8"),
+        )
+        print(f"[Document Cache] Stored verified copy for '{act_title}'")
+    except OSError as error:
+        print(
+            f"[Document Cache Warning] Could not store '{act_title}': "
+            f"{type(error).__name__} {error!r}"
+        )
 
 
 # ============================================================================
@@ -480,15 +739,27 @@ class WebDocumentFetcher:
         self.search_tool = TavilySearch(max_results=10)
 
     async def _search_web_for_links(
-        self, act_name: str, act_en: str | None = None, act_ne: str | None = None
+        self,
+        act_name: str,
+        act_en: str | None = None,
+        act_ne: str | None = None,
+        search_terms: list[str] | None = None,
     ) -> list[str]:
         """Searches the web using ordered statutory anchor phrases."""
         official_en = (act_en or act_name).strip()
         official_ne = (act_ne or "").strip()
         urls: list[str] = []
         seen_urls: set[str] = set()
+        targeted_queries = [
+            f'"{official_en}" {term[:180]} Nepal law PDF'
+            for term in (search_terms or [])
+            if term.strip()
+        ]
+        queries = list(
+            dict.fromkeys(targeted_queries + build_search_queries(official_en, official_ne))
+        )
 
-        for query in build_search_queries(official_en, official_ne):
+        for query in queries:
             try:
                 results = await self.search_tool.ainvoke({"query": query})
                 if isinstance(results, dict):
@@ -519,8 +790,11 @@ class WebDocumentFetcher:
                     ):
                         seen_urls.add(url)
                         urls.append(url)
-            except Exception as e:
-                print(f"[Search Warning] Query failed: {query}: {e}")
+            except Exception as error:
+                print(
+                    f"[Search Warning] Query failed: {query}: "
+                    f"{type(error).__name__} {error!r}"
+                )
 
             if len(urls) >= 10:
                 break
@@ -528,26 +802,19 @@ class WebDocumentFetcher:
         return urls[:10]
 
     async def fetch_best_document(
-        self, act_name: str, act_en: str | None = None, act_ne: str | None = None
+        self,
+        act_name: str,
+        act_en: str | None = None,
+        act_ne: str | None = None,
+        search_terms: list[str] | None = None,
     ) -> DocumentFetchResult:
         """
-        Searches candidate URLs, checks top 4 sequentially in RAM, scores each document,
-        and returns the highest-scoring verified DocumentFetchResult.
+        Uses a verified cache, then curated sources, then trusted search results.
+        Candidate documents are inspected sequentially with a bounded download count.
         """
-        urls = await self._search_web_for_links(act_name, act_en, act_ne)
-        if not urls:
-            return DocumentFetchResult(
-                success=False,
-                error_message=f"No search results found for '{act_name}'.",
-            )
-
-        clean_urls = [
-            u for u in urls if not any(bad in u.lower() for bad in BLACKLISTED_DOMAINS)
-        ]
-        clean_urls.sort(
-            key=lambda u: (".gov.np" in u.lower(), u.lower().endswith(".pdf")),
-            reverse=True,
-        )
+        cached_result = _load_cached_document(act_name, act_en)
+        if cached_result:
+            return cached_result
 
         headers = {
             "User-Agent": (
@@ -560,9 +827,40 @@ class WebDocumentFetcher:
             "Connection": "close",
         }
 
-        MIN_ACCEPTABLE_SCORE = 30
-        HIGH_CONFIDENCE_SCORE = 150
-        evaluated_results: list[dict] = []
+        async def candidate_urls():
+            seen_urls = set()
+            for url in _known_document_sources(act_name, act_en, act_ne):
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    yield url
+
+            search_urls = await self._search_web_for_links(
+                act_name,
+                act_en,
+                act_ne,
+                search_terms=search_terms,
+            )
+            clean_urls = [
+                url
+                for url in search_urls
+                if _is_trusted_document_source(url)
+                and not any(bad in url.lower() for bad in BLACKLISTED_DOMAINS)
+            ]
+            clean_urls.sort(
+                key=lambda url: (
+                    ".gov.np" in url.lower(),
+                    url.lower().endswith(".pdf"),
+                ),
+                reverse=True,
+            )
+            for url in clean_urls:
+                if url not in seen_urls:
+                    seen_urls.add(url)
+                    yield url
+
+        best_result: DocumentFetchResult | None = None
+        best_score = MIN_ACCEPTABLE_SCORE - 1
+        inspected_count = 0
 
         async with httpx.AsyncClient(
             headers=headers,
@@ -570,32 +868,49 @@ class WebDocumentFetcher:
             timeout=15.0,
             verify=False,
         ) as client:
-            # Inspect and score top 4 candidates ONE BY ONE
-            for url in clean_urls[:4]:
+            async for url in candidate_urls():
+                if inspected_count >= MAX_CANDIDATES_TO_INSPECT:
+                    break
+                inspected_count += 1
+                print(f"[Document Fetch] Inspecting candidate {inspected_count}: {url}")
                 candidate = await resolve_and_download_url(client, url)
                 if not candidate.get("valid"):
                     continue
 
                 file_type = candidate.get("file_type")
-
-                # Case A: PDF Documents
                 if file_type in ("pdf", "embedded_pdf"):
-                    pdf_bytes = candidate["file_bytes"]
+                    pdf_bytes = candidate.get("file_bytes")
+                    if not pdf_bytes:
+                        continue
                     is_english, page1_text = inspect_pdf_bytes(pdf_bytes)
+                    if not _matches_expected_document_title(
+                        act_en or act_name, page1_text
+                    ):
+                        print(
+                            f"[Document Fetch] Rejected PDF with a non-matching "
+                            f"title: {candidate['url']}"
+                        )
+                        del candidate, pdf_bytes
+                        gc.collect()
+                        continue
 
                     score = score_candidate_document(
                         url=candidate["url"],
                         page1_text=page1_text,
                         is_english=is_english,
-                        expected_title=act_name,
+                        expected_title=act_en or act_name,
                     )
 
                     if score < MIN_ACCEPTABLE_SCORE:
+                        print(
+                            f"[Document Fetch] Rejected low-scoring PDF "
+                            f"(score {score}): {candidate['url']}"
+                        )
                         del pdf_bytes, candidate
                         gc.collect()
                         continue
 
-                    result_obj = DocumentFetchResult(
+                    candidate_result = DocumentFetchResult(
                         success=True,
                         source_url=candidate["url"],
                         file_bytes=pdf_bytes,
@@ -607,16 +922,35 @@ class WebDocumentFetcher:
                             else "nepali_legal_chunks"
                         ),
                     )
-                    evaluated_results.append({"score": score, "result": result_obj})
+                    candidate["file_bytes"] = None
+                    del candidate, pdf_bytes
+                    if score > best_score:
+                        if best_result:
+                            best_result.file_bytes = None
+                            best_result.file_text = None
+                            gc.collect()
+                        best_result = candidate_result
+                        best_score = score
+                    else:
+                        candidate_result.file_bytes = None
 
-                    # Stop immediately if we found an authoritative statute PDF
                     if score >= HIGH_CONFIDENCE_SCORE:
                         break
 
-                # Case B: Complete Plain HTML Text
                 elif file_type == "html_text":
                     html_str = candidate.get("file_text", "")
                     if not is_complete_html_statute(html_str):
+                        del html_str, candidate
+                        gc.collect()
+                        continue
+
+                    if not _matches_expected_document_title(
+                        act_en or act_name, html_str[:3000]
+                    ):
+                        print(
+                            f"[Document Fetch] Rejected HTML with a non-matching "
+                            f"title: {candidate['url']}"
+                        )
                         del html_str, candidate
                         gc.collect()
                         continue
@@ -628,15 +962,19 @@ class WebDocumentFetcher:
                         url=candidate["url"],
                         page1_text=html_str[:2000],
                         is_english=is_english,
-                        expected_title=act_name,
+                        expected_title=act_en or act_name,
                     )
 
                     if score < MIN_ACCEPTABLE_SCORE:
+                        print(
+                            f"[Document Fetch] Rejected low-scoring HTML "
+                            f"(score {score}): {candidate['url']}"
+                        )
                         del html_str, candidate
                         gc.collect()
                         continue
 
-                    result_obj = DocumentFetchResult(
+                    candidate_result = DocumentFetchResult(
                         success=True,
                         source_url=candidate["url"],
                         file_text=html_str,
@@ -648,26 +986,29 @@ class WebDocumentFetcher:
                             else "nepali_legal_chunks"
                         ),
                     )
-                    evaluated_results.append({"score": score, "result": result_obj})
+                    candidate["file_text"] = None
+                    del html_str, candidate
+                    if score > best_score:
+                        if best_result:
+                            best_result.file_bytes = None
+                            best_result.file_text = None
+                            gc.collect()
+                        best_result = candidate_result
+                        best_score = score
+                    else:
+                        candidate_result.file_text = None
 
                     if score >= HIGH_CONFIDENCE_SCORE:
                         break
 
-        if evaluated_results:
-            evaluated_results.sort(key=lambda x: x["score"], reverse=True)
-            best = evaluated_results[0]
-
-            # Free RAM from any lower-scoring candidates before returning
-            for other in evaluated_results[1:]:
-                other["result"].file_bytes = None
-                other["result"].file_text = None
-            gc.collect()
-
+        if best_result:
+            if best_result.file_bytes:
+                _cache_verified_pdf(act_name, act_en, best_result)
             print(
-                f"[Selection Success] Selected URL: {best['result'].source_url} "
-                f"(Score: {best['score']})"
+                f"[Selection Success] Selected URL: {best_result.source_url} "
+                f"(Score: {best_score})"
             )
-            return best["result"]
+            return best_result
 
         return DocumentFetchResult(
             success=False,

@@ -2,6 +2,7 @@ from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from chatbot.models.model import LegalGraphState
+from chatbot.nodes.decompose_prompt_node import decompose_prompt_node
 from chatbot.nodes.query_node import prepare_query_node
 from chatbot.nodes.format_node import format_context_node
 from chatbot.nodes.answer_node import generate_answer_node
@@ -15,14 +16,15 @@ def build_english_rag_graph() -> CompiledStateGraph:
 
     Execution Paths:
     1. Web Document Search:
-       prepare_query -> retrieve -> format_context -> generate -> END
+       decompose_prompt -> prepare_query -> retrieve -> format_context -> generate -> END
 
     2. Web Search Fallback:
-       prepare_query -> retrieve -> web_search -> format_context -> generate -> END
+       decompose_prompt -> prepare_query -> retrieve -> web_search -> format_context -> generate -> END
     """
     workflow = StateGraph(LegalGraphState)
 
     # 1. Register all graph nodes
+    workflow.add_node("decompose_prompt", decompose_prompt_node)
     workflow.add_node("prepare_query", prepare_query_node)
     workflow.add_node("web_search", web_search_node)
     workflow.add_node("doc_search", doc_search_node)
@@ -30,7 +32,8 @@ def build_english_rag_graph() -> CompiledStateGraph:
     workflow.add_node("generate", generate_answer_node)
 
     # 2. Set entry point and primary edge
-    workflow.set_entry_point("prepare_query")
+    workflow.set_entry_point("decompose_prompt")
+    workflow.add_edge("decompose_prompt", "prepare_query")
     workflow.add_edge("prepare_query", "doc_search")
 
     # 3. Add conditional fallback edge after vector retrieval

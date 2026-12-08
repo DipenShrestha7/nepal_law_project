@@ -45,6 +45,8 @@ def search_web(query: str):
 
         if not url:
             continue
+        if not isinstance(content, str) or not content.strip():
+            continue
         if any(blocked in url.lower() for blocked in blacklisted_domains):
             continue
 
@@ -67,21 +69,89 @@ def search_web(query: str):
 
 
 def web_search_node(state: LegalGraphState):
-    """Executes web search when local vector retrieval fails or is insufficient."""
-    question = state["question"]
-    target_act = state.get("anchors", {}).get("target_act", "")
+    """Searches separately for requests not covered by statute-document retrieval."""
+    existing_documents = [
+        document
+        for document in (state.get("documents") or [])
+        if document.get("doc_type") != "retrieval_status"
+    ]
+    plans = state.get("query_plans") or []
+    if not plans:
+        parts = state.get("prompt_parts") or [state.get("question", "")]
+        plans = [
+            {
+                "question_id": f"Q{index}",
+                "question": part,
+                "target_acts": [],
+                "sub_queries": [],
+            }
+            for index, part in enumerate(parts, start=1)
+        ]
 
-    # Formulate a clean legal search query
-    search_query = f"{question} {target_act} Nepal legal overview law summary".strip()
+    gaps = set(state.get("retrieval_gaps") or [])
+    if not gaps and not existing_documents:
+        gaps = {
+            plan.get("question_id") or f"Q{index}"
+            for index, plan in enumerate(plans, start=1)
+        }
 
-    return {"documents": search_web(search_query)}
+    documents = list(existing_documents)
+    remaining_gaps = []
+    for index, plan in enumerate(plans, start=1):
+        question_id = plan.get("question_id") or f"Q{index}"
+        if question_id not in gaps:
+            continue
+
+        question = plan.get("question") or state.get("question", "")
+        act_names = [
+            target.get("act_en") or target.get("act_ne") or ""
+            for target in (plan.get("target_acts") or [])
+        ]
+        focused_queries = [
+            target.get("focused_query") or ""
+            for target in (plan.get("target_acts") or [])
+        ]
+        search_query = " ".join(
+            part.strip()
+            for part in [
+                question,
+                *act_names,
+                *focused_queries,
+                *(plan.get("sub_queries") or []),
+                "Nepal law statute",
+            ]
+            if isinstance(part, str) and part.strip()
+        )
+        print(f"[Node: web_search] Searching missing request {question_id}")
+        results = search_web(search_query)
+        if results:
+            for result in results:
+                result["question_id"] = question_id
+                result["question_text"] = question
+            documents.extend(results)
+        else:
+            remaining_gaps.append(question_id)
+            documents.append(
+                {
+                    "question_id": question_id,
+                    "question_text": question,
+                    "act_title": "Retrieval status",
+                    "title": "No supporting source was retrieved",
+                    "content_text": (
+                        "Neither official-document retrieval nor web search found "
+                        "supporting legal text for this request. Do not infer the law."
+                    ),
+                    "doc_type": "retrieval_status",
+                }
+            )
+
+    return {"documents": documents, "retrieval_gaps": remaining_gaps}
 
 
 def route_after_retrieval(state: LegalGraphState):
-    """Choose formatted document context or the general web-search fallback."""
+    """Use fallback search if any request has no retrieved source material."""
     documents = state.get("documents", [])
 
-    if documents:
-        return "generate"
-
-    return "web_search"
+    if state.get("retrieval_gaps") or not documents:
+        return "web_search"
+    return "generate"

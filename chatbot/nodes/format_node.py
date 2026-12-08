@@ -28,6 +28,13 @@ def format_context_node(state: LegalGraphState) -> Dict[str, Any]:
             f"Authority: {act_title}",
             f"Document: {doc_type}",
         ]
+        question_id = doc.get("question_id")
+        question_text = doc.get("question_text")
+        if question_id:
+            request_label = f"Request: {question_id}"
+            if question_text:
+                request_label += f" - {question_text}"
+            header_fields.insert(0, request_label)
 
         # 3. Add statutory identifiers only if they exist and are valid
         art_num = doc.get("article_number")
